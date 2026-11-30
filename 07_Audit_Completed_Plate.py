@@ -16,6 +16,17 @@ RESERVED_WELL = "H12"
 FILLABLE_WELL_COUNT = 95
 
 
+def is_manual_imaging_row(row: dict) -> bool:
+    confirmation = str(row.get("Plating Confirmation") or "").strip().lower()
+    if confirmation == "manual plating hires":
+        return True
+    # Rows created before the Top Well Image column fix stored confirmation one column early.
+    return (
+        not confirmation
+        and str(row.get("Top Well Image") or "").strip().lower() == "manual plating hires"
+    )
+
+
 def normalize_plate(value: str) -> str:
     plate = "".join(ch for ch in value.strip().upper() if ch.isalnum() or ch in "_-")
     if not plate:
@@ -139,15 +150,16 @@ def audit_plate(openpnp_root: Path, plate_number: str, repair_missing: bool = Fa
             well = row.get("Well Number", "").strip().upper()
             if not well or well == RESERVED_WELL or status_marks_unavailable(row.get("Notes", "")):
                 continue
+            required_kinds = ("hires",) if is_manual_imaging_row(row) else IMAGE_KINDS
             missing_kinds = [
                 kind
-                for kind in IMAGE_KINDS
+                for kind in required_kinds
                 if not (image_dir / f"IMG-DNA-{plate}-{well}_{kind}.png").exists()
             ]
             missing_metadata = (
                 not row.get("Scan ID")
                 or not row.get("Target Number")
-                or not row.get("Source Scan Image")
+                or (not is_manual_imaging_row(row) and not row.get("Source Scan Image"))
             )
             if (missing_kinds or missing_metadata) and well in latest_attempts:
                 recovered_wells.append(
@@ -196,14 +208,19 @@ def audit_plate(openpnp_root: Path, plate_number: str, repair_missing: bool = Fa
         if row is None:
             missing_or_unoccupied_wells.append(well)
             continue
+        required_kinds = ("hires",) if is_manual_imaging_row(row) else IMAGE_KINDS
         missing_kinds = [
             kind
-            for kind in IMAGE_KINDS
+            for kind in required_kinds
             if not (image_dir / f"IMG-DNA-{plate}-{well}_{kind}.png").exists()
         ]
         if missing_kinds:
             missing_images.append({"well": well, "missing": missing_kinds})
-        if not row.get("Scan ID") or not row.get("Target Number") or not row.get("Source Scan Image"):
+        if (
+            not row.get("Scan ID")
+            or not row.get("Target Number")
+            or (not is_manual_imaging_row(row) and not row.get("Source Scan Image"))
+        ):
             missing_trace_metadata.append(well)
 
     passed = (

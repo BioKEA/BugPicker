@@ -2,8 +2,8 @@
 """12: Occasionally fine-tune the BioCLIP backbone for BugPicker taxonomy.
 
 This is the slower, less frequent taxonomy update path. It trains from the same
-curated taxonomy manifest as the weekly Order-head retrainer, but it updates the
-BioCLIP image encoder as well as the taxonomy Order head.
+curated taxonomy manifest as the weekly taxonomic-group head retrainer, but it updates the
+BioCLIP image encoder as well as the taxonomy-group head.
 """
 
 from __future__ import annotations
@@ -89,23 +89,9 @@ def stratified_specimen_split(specimens: list[Any], validation_fraction: float, 
 
 
 def load_checkpoint(checkpoint_path: Path, device: torch.device):
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    species_names = list(checkpoint["species_names"])
-    order_names = list(checkpoint["all_orders"])
-    order_to_idx = {str(name): index for index, name in enumerate(order_names)}
-    classifier = HierarchicalClassifier(
-        embedding_dim=int(checkpoint.get("embedding_dim", 768)),
-        hidden_dim=int(checkpoint.get("hidden_dim", 512)),
-        num_species=len(species_names),
-        num_orders=len(order_names),
-        dropout=float(checkpoint.get("dropout", 0.30)),
+    classifier, checkpoint, order_names, order_to_idx = (
+        taxonomy_head_retrainer.load_checkpoint_model(checkpoint_path, device)
     )
-    classifier.load_state_dict(checkpoint["model_state_dict"])
-    classifier.to(device)
-    for parameter in classifier.parameters():
-        parameter.requires_grad = False
-    for parameter in classifier.order_head.parameters():
-        parameter.requires_grad = True
     return checkpoint, classifier, order_names, order_to_idx
 
 
@@ -227,10 +213,10 @@ def main() -> int:
     if len(specimens) < 200:
         raise SystemExit(
             f"Backbone fine-tuning needs at least 200 reviewed specimens; found {len(specimens)}. "
-            "Use weekly Order-head retraining until more labels accumulate."
+            "Use weekly taxonomic-group head retraining until more labels accumulate."
         )
     if len(set(specimen.order for specimen in specimens)) < 3:
-        raise SystemExit("Backbone fine-tuning needs at least 3 represented Orders.")
+        raise SystemExit("Backbone fine-tuning needs at least 3 represented taxonomic groups.")
 
     train_keys, val_keys = stratified_specimen_split(specimens, args.validation_fraction, args.seed)
     train_views, val_views = build_view_examples(specimens, train_keys, val_keys)

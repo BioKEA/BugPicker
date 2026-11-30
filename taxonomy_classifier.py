@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
+from taxonomy_groups import TAXONOMIC_GROUPS, canonical_taxonomic_group, group_indices
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -88,7 +89,8 @@ class TaxonomyClassifier:
         )
 
         self.species_names = list(checkpoint["species_names"])
-        self.order_names = list(checkpoint["all_orders"])
+        self.source_order_names = list(checkpoint["all_orders"])
+        self.order_names = list(TAXONOMIC_GROUPS)
 
         embedding_dim = int(checkpoint.get("embedding_dim", 768))
         hidden_dim = int(checkpoint.get("hidden_dim", 512))
@@ -98,7 +100,7 @@ class TaxonomyClassifier:
             embedding_dim=embedding_dim,
             hidden_dim=hidden_dim,
             num_species=len(self.species_names),
-            num_orders=len(self.order_names),
+            num_orders=len(self.source_order_names),
             dropout=dropout,
         )
         self.classifier.load_state_dict(checkpoint["model_state_dict"])
@@ -151,7 +153,16 @@ class TaxonomyClassifier:
         with torch.inference_mode():
             _, order_logits_by_view = self.classifier(embeddings)
             order_probs_by_view = torch.softmax(order_logits_by_view, dim=-1)
-            order_probs = normalize_probabilities(order_probs_by_view.mean(dim=0))
+            source_probs = normalize_probabilities(order_probs_by_view.mean(dim=0))
+            grouped = []
+            indices_by_group = group_indices(self.source_order_names)
+            for group in self.order_names:
+                indices = indices_by_group[group]
+                grouped.append(
+                    source_probs[indices].sum() if indices
+                    else source_probs.new_tensor(0.0)
+                )
+            order_probs = normalize_probabilities(torch.stack(grouped))
 
             # Keep a species prediction from the same hierarchical checkpoint.
             # Species uses an averaged BioCLIP embedding and is informational only
@@ -173,6 +184,9 @@ class TaxonomyClassifier:
             "fusion": "order_probability_average",
             "checkpoint": self.checkpoint_path.name,
             "views_used": view_names,
+            "taxonomic_group": order_top3[0]["name"],
+            "taxonomic_group_confidence": order_top3[0]["confidence"],
+            "taxonomic_group_top3": order_top3,
             "order": order_top3[0]["name"],
             "order_confidence": order_top3[0]["confidence"],
             "order_top3": order_top3,

@@ -120,7 +120,7 @@ with (imports) {
             return 'Starting debris classifier training';
         }
         if (text.indexOf('10_Retrain_Taxonomy_Classifier.py') >= 0) {
-            return 'Starting taxonomy Order-head training';
+            return 'Starting taxonomy group-head training';
         }
         if (text.indexOf('11_Evaluate_Taxonomy_Candidate.py') >= 0) {
             return 'Evaluating taxonomy candidate';
@@ -353,7 +353,7 @@ with (imports) {
     var panel = new JPanel(new GridLayout(0, 2, 8, 8));
     panel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
     var updateDebrisBox = new JCheckBox('Weekly: retrain debris classifier', true);
-    var updateTaxonomyBox = new JCheckBox('Weekly: retrain taxonomy Order head', true);
+    var updateTaxonomyBox = new JCheckBox('Weekly: retrain taxonomy group head', true);
     var updateBackboneBox = new JCheckBox('Monthly: fine-tune taxonomy BioCLIP backbone', false);
     var debrisEpochsField = new JTextField('8', 5);
     var taxonomyEpochsField = new JTextField('8', 5);
@@ -366,7 +366,7 @@ with (imports) {
     panel.add(new JLabel('Candidate only; review after training'));
     panel.add(new JLabel('Debris epochs'));
     panel.add(debrisEpochsField);
-    panel.add(new JLabel('Taxonomy Order-head epochs'));
+    panel.add(new JLabel('Taxonomy group-head epochs'));
     panel.add(taxonomyEpochsField);
     panel.add(new JLabel('BioCLIP backbone epochs'));
     panel.add(backboneEpochsField);

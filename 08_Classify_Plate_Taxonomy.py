@@ -15,14 +15,18 @@ from typing import Any
 
 from plate_xlsx_export import synchronize_workbook, DEFAULT_TEMPLATE
 from taxonomy_classifier import TaxonomyClassifier
+from taxonomy_groups import (
+    REVIEW_TAXONOMIC_GROUPS,
+    canonical_taxonomic_group,
+)
 
 IMAGE_KINDS = ("scan", "hires", "bottom", "well")
 INVALID_IMAGE_CODES = {"", "nan", "none", "null", "<blank>", "blank"}
 
 AI_COLUMNS = [
-    "AI Order",
-    "AI Order Confidence",
-    "AI Order Top 3",
+    "AI Taxonomic Group",
+    "AI Taxonomic Group Confidence",
+    "AI Taxonomic Group Top 3",
     "AI Species",
     "AI Species Confidence",
     "AI Species Top 3",
@@ -33,10 +37,18 @@ AI_COLUMNS = [
     "AI Taxonomy Error",
     "AI Taxonomy Timestamp",
     "Taxonomy Review Status",
-    "Taxonomy Reviewed Order",
+    "Taxonomy Reviewed Group",
     "Taxonomy Image Consistency",
     "Taxonomy Reviewed At",
 ]
+
+LEGACY_TAXONOMY_COLUMNS = {
+    "Order": "Taxonomic Group",
+    "AI Order": "AI Taxonomic Group",
+    "AI Order Confidence": "AI Taxonomic Group Confidence",
+    "AI Order Top 3": "AI Taxonomic Group Top 3",
+    "Taxonomy Reviewed Order": "Taxonomy Reviewed Group",
+}
 
 CONSISTENCY_OPTIONS = [
     "Same specimen across images",
@@ -136,14 +148,33 @@ def atomic_write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, str
 
 
 def ensure_columns(fieldnames: list[str]) -> list[str]:
-    if "Order" not in fieldnames:
-        fieldnames.append("Order")
+    fieldnames = [LEGACY_TAXONOMY_COLUMNS.get(name, name) for name in fieldnames]
+    fieldnames = list(dict.fromkeys(fieldnames))
+    if "Taxonomic Group" not in fieldnames:
+        fieldnames.append("Taxonomic Group")
     if "Notes" not in fieldnames:
         fieldnames.append("Notes")
     for column in AI_COLUMNS:
         if column not in fieldnames:
             fieldnames.append(column)
     return fieldnames
+
+
+def migrate_taxonomy_columns(row: dict[str, str]) -> dict[str, str]:
+    for legacy, current in LEGACY_TAXONOMY_COLUMNS.items():
+        legacy_value = str(row.get(legacy) or "").strip()
+        if legacy_value and not str(row.get(current) or "").strip():
+            row[current] = (
+                canonical_taxonomic_group(legacy_value)
+                if current in {
+                    "Taxonomic Group",
+                    "AI Taxonomic Group",
+                    "Taxonomy Reviewed Group",
+                }
+                else legacy_value
+            )
+        row.pop(legacy, None)
+    return row
 
 
 def apply_consistency_note(row: dict[str, str], consistency: str) -> None:
@@ -158,9 +189,14 @@ def apply_consistency_note(row: dict[str, str], consistency: str) -> None:
 
 
 def apply_prediction_to_row(row: dict[str, str], prediction: dict[str, Any]) -> None:
-    row["AI Order"] = str(prediction["order"])
-    row["AI Order Confidence"] = f"{float(prediction['order_confidence']):.6f}"
-    row["AI Order Top 3"] = format_top3(prediction["order_top3"])
+    group = canonical_taxonomic_group(
+        prediction.get("taxonomic_group") or prediction["order"]
+    )
+    confidence = float(prediction.get("taxonomic_group_confidence", prediction["order_confidence"]))
+    top3 = prediction.get("taxonomic_group_top3", prediction["order_top3"])
+    row["AI Taxonomic Group"] = group
+    row["AI Taxonomic Group Confidence"] = f"{confidence:.6f}"
+    row["AI Taxonomic Group Top 3"] = format_top3(top3)
     row["AI Species"] = str(prediction.get("species", ""))
     row["AI Species Confidence"] = f"{float(prediction.get('species_confidence', 0.0)):.6f}"
     row["AI Species Top 3"] = format_top3(prediction.get("species_top3", []))
@@ -189,16 +225,7 @@ def write_reports(report_dir: Path, run_records: list[dict[str, Any]], summary: 
 
 
 def load_order_names(classifier: TaxonomyClassifier | None, rows: list[dict[str, str]]) -> list[str]:
-    names: set[str] = set()
-    if classifier is not None:
-        names.update(str(name) for name in classifier.order_names)
-    for row in rows:
-        names.update(parse_top3(row.get("AI Order Top 3", "")))
-        for column in ("AI Order", "Order"):
-            value = str(row.get(column) or "").strip()
-            if value:
-                names.add(value)
-    return sorted(names)
+    return list(REVIEW_TAXONOMIC_GROUPS)
 
 
 def review_predictions(
@@ -253,7 +280,7 @@ def review_predictions(
 
     controls = ttk.Frame(root, padding=8)
     controls.pack(fill="x")
-    ttk.Label(controls, text="Order").grid(row=0, column=0, sticky="w")
+    ttk.Label(controls, text="Taxonomic group").grid(row=0, column=0, sticky="w")
     order_box = ttk.Combobox(controls, textvariable=order_var, values=order_names, width=36)
     order_box.grid(row=0, column=1, sticky="ew", padx=6)
     ttk.Label(controls, text="Image consistency").grid(row=1, column=0, sticky="w")
@@ -282,10 +309,14 @@ def review_predictions(
         image_code = normalize_image_code(row.get("Image Code"))
         title_var.set(f"{current['index'] + 1} of {len(row_indices)}    Well {well}    {image_code}")
         prediction_var.set(
-            f"AI Order: {row.get('AI Order', '')} "
-            f"({row.get('AI Order Confidence', '')})    Top 3: {row.get('AI Order Top 3', '')}"
+            f"AI Taxonomic group: {row.get('AI Taxonomic Group', row.get('AI Order', ''))} "
+            f"({row.get('AI Taxonomic Group Confidence', row.get('AI Order Confidence', ''))})    "
+            f"Top 3: {row.get('AI Taxonomic Group Top 3', row.get('AI Order Top 3', ''))}"
         )
-        order_var.set(str(row.get("AI Order") or row.get("Order") or ""))
+        order_var.set(canonical_taxonomic_group(
+            row.get("AI Taxonomic Group") or row.get("Taxonomic Group")
+            or row.get("AI Order") or row.get("Order") or ""
+        ))
         consistency_var.set(str(row.get("Taxonomy Image Consistency") or DEFAULT_IMAGE_CONSISTENCY))
         paths = find_image_paths(image_dir, image_code)
         for kind, label in image_labels.items():
@@ -304,18 +335,18 @@ def review_predictions(
         consistency = str(consistency_var.get() or "").strip()
         now = utc_now()
         row["Taxonomy Review Status"] = "validated" if selected_order else "no_order"
-        row["Taxonomy Reviewed Order"] = selected_order
+        row["Taxonomy Reviewed Group"] = selected_order
         row["Taxonomy Image Consistency"] = consistency
         row["Taxonomy Reviewed At"] = now
         apply_consistency_note(row, consistency)
         if selected_order:
-            row["Order"] = selected_order
+            row["Taxonomic Group"] = selected_order
         decision = {
             "plate": plate,
             "well": str(row.get("Well Number") or "").strip(),
             "image_code": normalize_image_code(row.get("Image Code")),
-            "ai_order": row.get("AI Order", ""),
-            "reviewed_order": selected_order,
+            "ai_taxonomic_group": row.get("AI Taxonomic Group", ""),
+            "reviewed_taxonomic_group": selected_order,
             "image_consistency": consistency,
             "reviewed_at": now,
         }
@@ -371,7 +402,7 @@ def main() -> int:
     with csv_path.open(encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         fieldnames = ensure_columns(list(reader.fieldnames or []))
-        rows = [dict(row) for row in reader]
+        rows = [migrate_taxonomy_columns(dict(row)) for row in reader]
 
     classifier = None if args.mock else TaxonomyClassifier()
     processed = 0
@@ -396,7 +427,7 @@ def main() -> int:
         if (
             not args.force
             and args.mode == "auto"
-            and str(row.get("Order") or "").strip()
+            and str(row.get("Taxonomic Group") or row.get("Order") or "").strip()
             and str(row.get("AI Taxonomy Status") or "").strip().lower() == "classified"
         ):
             skipped += 1
@@ -413,9 +444,9 @@ def main() -> int:
             )
             apply_prediction_to_row(row, prediction)
             if args.mode == "auto":
-                row["Order"] = str(prediction["order"])
+                row["Taxonomic Group"] = str(prediction.get("taxonomic_group") or prediction["order"])
                 row["Taxonomy Review Status"] = "auto"
-                row["Taxonomy Reviewed Order"] = str(prediction["order"])
+                row["Taxonomy Reviewed Group"] = str(prediction.get("taxonomic_group") or prediction["order"])
                 row["Taxonomy Image Consistency"] = "not manually reviewed"
                 row["Taxonomy Reviewed At"] = utc_now()
             else:

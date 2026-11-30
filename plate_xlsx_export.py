@@ -7,6 +7,7 @@ import argparse
 import csv
 import os
 import tempfile
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ DEFAULT_TEMPLATE = SCRIPT_DIR / "Data/plate_spreadsheet_template.xlsx"
 HEADER_ALIASES = {
     "quantifiedvolumeul": "quantifiedvolume",
     "volremainingul": "volremaining",
+    "order": "taxonomicgroup",
 }
 
 NUMERIC_HEADERS = {
@@ -65,11 +67,40 @@ def synchronize_workbook(csv_path: Path, template_path: Path, output_path: Path)
     worksheet = workbook.active
     csv_by_normalized = {normalize_header(header): header for header in csv_headers}
     mapped_columns: dict[int, str] = {}
+    mapped_csv_headers: set[str] = set()
+    appended_columns = 0
     for column in range(1, worksheet.max_column + 1):
         normalized = normalize_header(worksheet.cell(row=1, column=column).value)
         csv_header = csv_by_normalized.get(normalized)
         if normalized and csv_header:
             mapped_columns[column] = csv_header
+            mapped_csv_headers.add(csv_header)
+            if normalized == "taxonomicgroup":
+                worksheet.cell(row=1, column=column).value = "Taxonomic Group"
+
+    template_last_column = max(1, worksheet.max_column)
+    template_last_row = max(2, worksheet.max_row)
+    for csv_header in csv_headers:
+        if csv_header in mapped_csv_headers:
+            continue
+        new_column = worksheet.max_column + 1
+        for row_number in range(1, template_last_row + 1):
+            source_cell = worksheet.cell(row=row_number, column=template_last_column)
+            target_cell = worksheet.cell(row=row_number, column=new_column)
+            if source_cell.has_style:
+                target_cell._style = copy(source_cell._style)
+            if source_cell.number_format:
+                target_cell.number_format = source_cell.number_format
+            target_cell.alignment = copy(source_cell.alignment)
+            target_cell.protection = copy(source_cell.protection)
+        worksheet.cell(row=1, column=new_column).value = csv_header
+        worksheet.column_dimensions[worksheet.cell(row=1, column=new_column).column_letter].width = max(
+            12,
+            min(32, len(csv_header) + 2),
+        )
+        mapped_columns[new_column] = csv_header
+        mapped_csv_headers.add(csv_header)
+        appended_columns += 1
 
     if not mapped_columns:
         raise ValueError("No template columns match the plate CSV headers")
@@ -105,6 +136,7 @@ def synchronize_workbook(csv_path: Path, template_path: Path, output_path: Path)
         "template": str(template_path),
         "rows": len(rows),
         "mapped_columns": len(mapped_columns),
+        "appended_columns": appended_columns,
     }
 
 

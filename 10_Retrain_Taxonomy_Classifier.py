@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""10: Retrain the BugPicker taxonomy Order head from reviewed plate labels.
+"""10: Retrain the BugPicker taxonomy-group head from reviewed plate labels.
 
 This script mirrors the insect/debris retraining workflow:
 
-- Human-reviewed Order labels come from Data/taxonomy_feedback/taxonomy_training_manifest.jsonl.
+- Human-reviewed taxonomic-group labels come from Data/taxonomy_feedback/taxonomy_training_manifest.jsonl.
 - Specimen images come from Plate_insect_images/P-<plate>/.
 - BioCLIP stays frozen.
 - The hierarchical classifier's shared layer and species head stay frozen.
-- Only the direct Order head is fine-tuned.
+- Only the direct taxonomic-group head is fine-tuned.
 - A candidate checkpoint is written by default.
 - --promote backs up and replaces Data/taxonomy_classifier.pt.
 
@@ -42,6 +42,7 @@ except ModuleNotFoundError as exc:
     ) from exc
 
 from taxonomy_classifier import BIOCLIP_MODEL, HierarchicalClassifier
+from taxonomy_groups import TAXONOMIC_GROUPS, canonical_taxonomic_group
 
 
 # ============================================================
@@ -129,7 +130,7 @@ def normalize_order(value: Any) -> str:
     text = text.rstrip("?").strip()
     if not text:
         return ""
-    return text
+    return canonical_taxonomic_group(text)
 
 
 def normalize_plate(value: Any) -> str:
@@ -518,9 +519,18 @@ def load_checkpoint_model(
         )
 
     species_names = list(checkpoint["species_names"])
-    order_names = list(checkpoint["all_orders"])
+    source_order_names = list(checkpoint["all_orders"])
+    order_names = list(TAXONOMIC_GROUPS)
     order_to_idx = {str(name): index for index, name in enumerate(order_names)}
 
+    source_model = HierarchicalClassifier(
+        embedding_dim=int(checkpoint.get("embedding_dim", 768)),
+        hidden_dim=int(checkpoint.get("hidden_dim", 512)),
+        num_species=len(species_names),
+        num_orders=len(source_order_names),
+        dropout=float(checkpoint.get("dropout", 0.30)),
+    )
+    source_model.load_state_dict(checkpoint["model_state_dict"])
     model = HierarchicalClassifier(
         embedding_dim=int(checkpoint.get("embedding_dim", 768)),
         hidden_dim=int(checkpoint.get("hidden_dim", 512)),
@@ -528,10 +538,27 @@ def load_checkpoint_model(
         num_orders=len(order_names),
         dropout=float(checkpoint.get("dropout", 0.30)),
     )
-    model.load_state_dict(checkpoint["model_state_dict"])
+    target_state = model.state_dict()
+    source_state = source_model.state_dict()
+    for key in target_state:
+        if not key.startswith("order_head.") and key in source_state:
+            target_state[key] = source_state[key]
+    source_groups = [canonical_taxonomic_group(name) for name in source_order_names]
+    for target_index, group in enumerate(order_names):
+        members = [i for i, value in enumerate(source_groups) if value == group]
+        if members:
+            target_state["order_head.weight"][target_index] = source_state["order_head.weight"][members].mean(dim=0)
+            target_state["order_head.bias"][target_index] = source_state["order_head.bias"][members].mean()
+        else:
+            target_state["order_head.weight"][target_index].zero_()
+            target_state["order_head.bias"][target_index] = -8.0
+    model.load_state_dict(target_state)
+    checkpoint = dict(checkpoint)
+    checkpoint["all_orders"] = order_names
+    checkpoint["taxonomy_label_schema"] = "bugpicker_taxonomic_group_v1"
     model.to(device)
 
-    # Only the direct Order head is trainable.
+    # Only the direct taxonomic-group head is trainable.
     for parameter in model.parameters():
         parameter.requires_grad = False
     for parameter in model.order_head.parameters():
@@ -613,10 +640,10 @@ def main() -> int:
     specimen_class_counts = Counter(specimen.order for specimen in specimens)
     if len(specimen_class_counts) < 2:
         raise SystemExit(
-            f"Need at least 2 represented Order classes; found {dict(specimen_class_counts)}"
+            f"Need at least 2 represented taxonomic groups; found {dict(specimen_class_counts)}"
         )
 
-    print("Reviewed specimens by Order:", flush=True)
+    print("Reviewed specimens by taxonomic group:", flush=True)
     for order, count in sorted(specimen_class_counts.items()):
         print(f"  {order:<24} {count:>6,}", flush=True)
 
@@ -736,7 +763,7 @@ def main() -> int:
         "plate_image_dir": str(args.plate_image_dir),
         "embedding_cache": str(args.cache),
         "bio_clip_model": BIOCLIP_MODEL,
-        "training_mode": "direct_order_head_only",
+        "training_mode": "direct_taxonomic_group_head_only",
         "frozen_components": ["bioclip", "shared", "species_head"],
         "trainable_components": ["order_head"],
         "specimen_count": len(specimens),

@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import traceback
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -62,17 +65,35 @@ def build_qa_model(architecture: str, class_count: int) -> nn.Module:
     raise ValueError(f"Unsupported QA architecture: {architecture}")
 
 
-def inspect_nozzle_model(image: np.ndarray) -> dict[str, Any] | None:
-    if not NOZZLE_QA_MODEL.exists():
-        return None
-    checkpoint = torch.load(NOZZLE_QA_MODEL, map_location="cpu", weights_only=False)
+@lru_cache(maxsize=2)
+def load_qa_model(path, revision, expected_classes, default_architecture):
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     classes = list(checkpoint.get("classes") or [])
-    if classes != ["empty_nozzle", "specimen_present"]:
+    if tuple(classes) != expected_classes:
         return None
-    architecture = str(checkpoint.get("architecture") or "small_qa_cnn")
+    architecture = str(checkpoint.get("architecture") or default_architecture)
     model = build_qa_model(architecture, len(classes))
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
+    return checkpoint, classes, model
+
+
+def current_qa_model(path, expected_classes, default_architecture):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    revision = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    return load_qa_model(path, revision, expected_classes, default_architecture)
+
+
+def inspect_nozzle_model(image: np.ndarray) -> dict[str, Any] | None:
+    loaded = current_qa_model(
+        NOZZLE_QA_MODEL, ("empty_nozzle", "specimen_present"), "small_qa_cnn"
+    )
+    if loaded is None:
+        return None
+    checkpoint, classes, model = loaded
 
     crop_fraction = checkpoint.get("center_crop_fraction")
     crop, _ = central_crop(
@@ -112,16 +133,12 @@ def inspect_nozzle_model(image: np.ndarray) -> dict[str, Any] | None:
 
 
 def inspect_well_model(image: np.ndarray) -> dict[str, Any] | None:
-    if not WELL_QA_MODEL.exists():
+    loaded = current_qa_model(
+        WELL_QA_MODEL, ("empty_well", "occupied_well"), "efficientnet_b0"
+    )
+    if loaded is None:
         return None
-    checkpoint = torch.load(WELL_QA_MODEL, map_location="cpu", weights_only=False)
-    classes = list(checkpoint.get("classes") or [])
-    if classes != ["empty_well", "occupied_well"]:
-        return None
-    architecture = str(checkpoint.get("architecture") or "efficientnet_b0")
-    model = build_qa_model(architecture, len(classes))
-    model.load_state_dict(checkpoint["state_dict"])
-    model.eval()
+    checkpoint, classes, model = loaded
 
     masked = image.copy()
     height, width = masked.shape[:2]
@@ -818,20 +835,14 @@ def inspect_nozzle(image: np.ndarray) -> dict[str, Any]:
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("image", type=Path)
-    parser.add_argument("--mode", choices=("well", "well_top", "nozzle"), required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
-
-    image = cv2.imread(str(args.image), cv2.IMREAD_COLOR)
+def inspect_image(path: Path, mode: str) -> dict[str, Any]:
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if image is None:
-        raise SystemExit(f"Could not read image: {args.image}")
+        raise ValueError(f"Could not read image: {path}")
 
-    if args.mode == "well":
+    if mode == "well":
         result = inspect_well(image)
-    elif args.mode == "well_top":
+    elif mode == "well_top":
         result = inspect_well_top(image)
         model_result = inspect_well_model(image)
         if model_result is None:
@@ -844,7 +855,7 @@ def main() -> int:
             result["well_empty"] = not bool(model_result["model_well_occupied"])
             result["bug_present"] = bool(model_result["model_well_occupied"])
             result["decision_source"] = "well_qa_model"
-    else:
+    elif mode == "nozzle":
         result = inspect_nozzle(image)
         model_result = inspect_nozzle_model(image)
         if model_result is None:
@@ -860,14 +871,43 @@ def main() -> int:
             # caller still requires two independently captured frames to clear.
             result["bug_present"] = model_bug_present
             result["decision_source"] = "nozzle_qa_model"
+    else:
+        raise ValueError(f"Unknown QA mode: {mode}")
     result.update(
         {
-            "image": str(args.image),
+            "image": str(path),
             "updated_at": datetime.now().isoformat(),
         }
     )
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def write_result(path: Path, result: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--worker"]:
+        for line in sys.stdin:
+            try:
+                request = json.loads(line)
+                result = inspect_image(Path(request["image"]), request["mode"])
+                write_result(Path(request["out"]), result)
+            except Exception:
+                traceback.print_exc()
+                return 1
+        return 0
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--mode", choices=("well", "well_top", "nozzle"), required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    result = inspect_image(args.image, args.mode)
+    write_result(args.out, result)
     print(json.dumps(result))
     return 0
 

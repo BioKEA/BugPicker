@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import time
+from taxonomy_groups import canonical_taxonomic_group
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -136,11 +137,15 @@ def update_taxonomy_manifest(openpnp_root: Path) -> dict[str, Any]:
     skipped_consistency = 0
     for file_path in taxonomy_decision_files(openpnp_root):
         for record in iter_jsonl(file_path) or []:
-            reviewed_order = str(record.get("reviewed_order") or "").strip()
+            reviewed_order = canonical_taxonomic_group(
+                record.get("reviewed_taxonomic_group") or record.get("reviewed_order")
+            )
             consistency = str(record.get("image_consistency") or "").strip()
             plate = str(record.get("plate") or "").strip().upper()
             image_code = str(record.get("image_code") or "").strip()
             if not reviewed_order or not plate or not image_code:
+                continue
+            if reviewed_order in {"Other Arthropoda", "Unidentified"}:
                 continue
             if consistency != "Same specimen across images":
                 skipped_consistency += 1
@@ -164,7 +169,10 @@ def update_taxonomy_manifest(openpnp_root: Path) -> dict[str, Any]:
                 "well": record.get("well", ""),
                 "image_code": image_code,
                 "order": reviewed_order,
-                "ai_order": record.get("ai_order", ""),
+                "taxonomic_group": reviewed_order,
+                "ai_taxonomic_group": (
+                    record.get("ai_taxonomic_group") or record.get("ai_order", "")
+                ),
                 "image_consistency": consistency,
                 "image_paths": image_paths,
                 "reviewed_at": record.get("reviewed_at", ""),
@@ -277,7 +285,7 @@ def promotion_candidates(commands: list[dict[str, Any]]) -> list[dict[str, Any]]
             })
         elif name == "11_Evaluate_Taxonomy_Candidate.py":
             candidates.append({
-                "name": "Taxonomy Order head",
+                "name": "Taxonomy group head",
                 "candidate_model": metrics.get("candidate_model", ""),
                 "active_model": metrics.get("active_model", ""),
                 "promotion_recommended": bool(metrics.get("promotion_recommended")),

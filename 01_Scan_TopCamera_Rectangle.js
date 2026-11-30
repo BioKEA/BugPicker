@@ -55,7 +55,7 @@ with (imports) {
     var hiResLightOnValue = '1';
     var hiResLightOffValue = '0';
     var pickerMinimumXmm = 0.0;
-    var pickerMaximumXmm = 459.0;
+    var pickerMaximumXmm = 467.0;
     var pickerXLimitMarginMm = 0.25;
     var pickerN1HeadOffsetXmm = 23.0;
     var minimumNozzleNeighborDistanceMm = 0.95;
@@ -2375,6 +2375,18 @@ with (imports) {
         return row[index];
     }
 
+    function isManualPlateImagingRow(headers, row) {
+        var confirmation = String(plateRowValueByHeader(headers, row, 'Plating Confirmation') || '')
+            .trim().toLowerCase();
+        if (confirmation === 'manual plating hires') {
+            return true;
+        }
+        // Rows created before the Top Well Image column fix stored confirmation one column early.
+        return confirmation.length === 0
+            && String(plateRowValueByHeader(headers, row, 'Top Well Image') || '')
+                .trim().toLowerCase() === 'manual plating hires';
+    }
+
     function setPlateRowValueByHeader(headers, row, headerName, value) {
         var index = plateHeaderIndex(headers, headerName);
         if (index < 0) {
@@ -2605,6 +2617,7 @@ with (imports) {
             metadata.hiResImage || '',
             metadata.bottomImage || '',
             metadata.wellImage || '',
+            metadata.topWellImage || '',
             metadata.confirmation || ''
         ];
     }
@@ -3167,6 +3180,7 @@ with (imports) {
         var auditDir = plateAuditFolder(plateNumber);
         var expectedImageKinds = ['scan', 'hires', 'bottom', 'well'];
         var occupied = {};
+        var manualImagingWells = {};
         var duplicateWells = [];
         var invalidWellRows = [];
         var missingRows = [];
@@ -3199,6 +3213,7 @@ with (imports) {
                     duplicateWells.push(rowWell);
                 }
                 occupied[rowWell] = true;
+                manualImagingWells[rowWell] = isManualPlateImagingRow(headers, row);
             }
             catch (wellError) {
                 invalidWellRows.push({
@@ -3220,8 +3235,9 @@ with (imports) {
             }
             var imageCode = imageCodeForWell(plateNumber, wellName);
             var missingForWell = [];
-            for (var imageIndex = 0; imageIndex < expectedImageKinds.length; imageIndex++) {
-                var kind = expectedImageKinds[imageIndex];
+            var requiredImageKinds = manualImagingWells[wellName] ? ['hires'] : expectedImageKinds;
+            for (var imageIndex = 0; imageIndex < requiredImageKinds.length; imageIndex++) {
+                var kind = requiredImageKinds[imageIndex];
                 var imageFile = new File(imageDir, imageCode + '_' + kind + '.png');
                 if (!imageFile.exists()) {
                     missingForWell.push(kind);
@@ -3255,9 +3271,12 @@ with (imports) {
             if (isReservedPlateWellName(metadataWell)) {
                 continue;
             }
+            var manualImagingRow = isManualPlateImagingRow(headers, metadataRow);
             if ((scanIdColumn >= 0 && String(metadataRow[scanIdColumn] || '').trim().length === 0)
                     || (targetNumberColumn >= 0 && String(metadataRow[targetNumberColumn] || '').trim().length === 0)
-                    || (sourceImageColumn >= 0 && String(metadataRow[sourceImageColumn] || '').trim().length === 0)) {
+                    || (!manualImagingRow
+                        && sourceImageColumn >= 0
+                        && String(metadataRow[sourceImageColumn] || '').trim().length === 0)) {
                 missingTraceMetadata.push(metadataWell);
             }
         }
@@ -7178,14 +7197,83 @@ with (imports) {
         return imageFile;
     }
 
+    var qaWorker = null;
+    var qaWorkerInput = null;
+    var qaWorkerDisabled = false;
+
+    function stopQaWorker() {
+        if (qaWorker !== null) {
+            qaWorker.destroyForcibly();
+            if (qaWorkerInput !== null) {
+                try {
+                    qaWorkerInput.close();
+                }
+                catch (closeError) {
+                    print('Could not close QA worker input: ' + closeError);
+                }
+            }
+            qaWorker = null;
+            qaWorkerInput = null;
+        }
+    }
+
+    function configureQaProcess(builder) {
+        builder.environment().put('OMP_NUM_THREADS', '1');
+        builder.environment().put('MKL_NUM_THREADS', '1');
+        builder.environment().put('OPENBLAS_NUM_THREADS', '1');
+        builder.directory(projectDir);
+    }
+
+    function inspectWithQaWorker(qaScript, qaDir, imageFile, mode, resultFile) {
+        if (qaWorker === null) {
+            var builder = new Packages.java.lang.ProcessBuilder(python, qaScript, '--worker');
+            configureQaProcess(builder);
+            builder.redirectErrorStream(true);
+            builder.redirectOutput(new File(qaDir, 'qa_worker.log'));
+            qaWorker = builder.start();
+            qaWorkerInput = new Packages.java.io.OutputStreamWriter(qaWorker.getOutputStream(), 'UTF-8');
+        }
+        qaWorkerInput.write(JSON.stringify({
+            image: imageFile.getAbsolutePath(),
+            mode: mode,
+            out: resultFile.getAbsolutePath()
+        }) + '\n');
+        qaWorkerInput.flush();
+        var start = Date.now();
+        while (!resultFile.exists()) {
+            if (!qaWorker.isAlive() || Date.now() - start >= 30000) {
+                throw new Error('QA worker exited or timed out; see qa_worker.log in the first scan QA folder.');
+            }
+            Packages.java.lang.Thread.sleep(20);
+        }
+    }
+
     function runQaInspection(scanDir, imageFile, mode, targetIndex) {
         var qaScript = new File(scriptsDir, '03_QA_Inspect_Image.py').getAbsolutePath();
         var qaDir = new File(scanDir, 'qa');
         qaDir.mkdirs();
         var resultFile = new File(qaDir, mode + '_target_' + pad(targetIndex + 1, 3)
-            + '_' + timestamp() + '.json');
+            + '_' + timestamp() + '_' + Packages.java.util.UUID.randomUUID().toString() + '.json');
         var stdoutLog = new File(qaDir, 'qa_' + mode + '.out.log');
         var stderrLog = new File(qaDir, 'qa_' + mode + '.err.log');
+
+        if (!qaWorkerDisabled) {
+            try {
+                inspectWithQaWorker(qaScript, qaDir, imageFile, mode, resultFile);
+                var workerResult = JSON.parse(readText(resultFile));
+                workerResult.qa_result_file = resultFile.getAbsolutePath();
+                return workerResult;
+            }
+            catch (workerError) {
+                stopQaWorker();
+                qaWorkerDisabled = true;
+                if (Packages.java.lang.Thread.currentThread().isInterrupted()
+                        || workerError instanceof Packages.java.lang.InterruptedException) {
+                    throw workerError;
+                }
+                print('QA worker failed; using one-shot inspection for the rest of this run: ' + workerError);
+            }
+        }
 
         var builder = new Packages.java.lang.ProcessBuilder(
             python,
@@ -7196,10 +7284,7 @@ with (imports) {
             '--out',
             resultFile.getAbsolutePath()
         );
-        builder.environment().put('OMP_NUM_THREADS', '1');
-        builder.environment().put('MKL_NUM_THREADS', '1');
-        builder.environment().put('OPENBLAS_NUM_THREADS', '1');
-        builder.directory(projectDir);
+        configureQaProcess(builder);
         builder.redirectOutput(stdoutLog);
         builder.redirectError(stderrLog);
         var process = builder.start();
@@ -9449,7 +9534,7 @@ with (imports) {
         );
     }
 
-    task(function() {
+    function runBugPicker() {
         if (typeof bugPickerRunMode !== 'undefined'
                 && String(bugPickerRunMode) === 'manual_plate_imaging') {
             runManualPlateImaging();
@@ -10216,6 +10301,15 @@ with (imports) {
             }
         }
         break;
+        }
+    }
+
+    task(function() {
+        try {
+            runBugPicker();
+        }
+        finally {
+            stopQaWorker();
         }
     });
 }
